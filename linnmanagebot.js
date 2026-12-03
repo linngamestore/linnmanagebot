@@ -967,6 +967,15 @@ export default {
       }
     }
 
+    // Public proxy for G2Bulk's keyless name check / server list (website users need no VPN).
+    if (url.pathname === '/g2bulk/checkPlayerId' || url.pathname === '/g2bulk/servers') {
+      if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: G2BULK_PROXY_HEADERS });
+      if (request.method === 'POST') {
+        try { return await handleG2BulkPublicPost(request, url.pathname.slice('/g2bulk/'.length)); }
+        catch (err) { console.error('/g2bulk proxy failed', err); return new Response('{"success":false}', { status: 502, headers: G2BULK_PROXY_HEADERS }); }
+      }
+    }
+
     // Public, edge-cached proxy for G2Bulk's keyless GET /v1/category/:id (voucher stock badge).
     // N storefront visitors cost ONE upstream call per cache window per Cloudflare location,
     // no Firestore reads, and no key is involved. See handleG2BulkCategory() at the bottom.
@@ -12473,4 +12482,27 @@ async function revokeWalletSessions(env, userId, reason, by) {
     await auditLog(env, 'sessions_revoked', by || 'system', { userId, reason: String(reason || ''), identities: uids.length });
     return uids.length;
   } catch (e) { console.error('revokeWalletSessions failed', e); return 0; }
+}
+
+
+// ---------------------------------------------------------------------------
+// G2Bulk public POST proxy - /g2bulk/checkPlayerId and /g2bulk/servers (no API key sent)
+// ---------------------------------------------------------------------------
+const G2BULK_PROXY_HEADERS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type',
+  'Content-Type': 'application/json',
+  'Cache-Control': 'no-store',
+};
+async function handleG2BulkPublicPost(request, path) {
+  const body = await request.text();
+  if (body.length > 2000) return new Response('{"success":false}', { status: 413, headers: G2BULK_PROXY_HEADERS });
+  const res = await fetch('https://api.g2bulk.com/v1/games/' + path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+    body,
+  });
+  // The website treats 404 as "route missing" and retries G2Bulk directly, so pass "not found" on as 422.
+  return new Response(await res.text(), { status: res.status === 404 ? 422 : res.status, headers: G2BULK_PROXY_HEADERS });
 }
