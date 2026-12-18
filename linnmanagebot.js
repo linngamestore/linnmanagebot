@@ -3334,6 +3334,153 @@ async function costNoticeSend(env, text) {
   try { const r = await tgSendReliable(env, { chat_id: env.TELEGRAM_CHAT_ID, parse_mode: 'HTML', text }); return !!(r && r.ok); }
   catch (e) { console.error('Cost notice failed:', (e && e.message) || e); return false; }
 }
+// ---- Cost report: ONE Telegram report a day (21:00 Yangon) ---------------------------------------------------
+// The per-run "starting"/"finished" messages, the per-game digest and the daily/cycle summaries are no longer sent.
+// Every run (start -> end) and every Cost change is written to settings/costReportLog instead, and costReportTick()
+// sends them as ONE table + a collapsible game list at COST_REPORT_HOUR. Guard alerts (held jumps, selling below
+// Cost) and "Cost Update failed" alerts still go out immediately. COST_LEGACY_MESSAGES = true brings the old ones back.
+const COST_REPORT_HOUR = 21;
+const COST_REPORT_PATH = 'settings/costReportLog';
+const COST_LEGACY_MESSAGES = false;
+const COST_REPORT_MAX_RUNS = 80;
+const COST_REPORT_MAX_GAMES = 80;
+const COST_REPORT_MAX_ROWS = 40;
+const COST_REPORT_GAMES_PER_MSG = 15;
+let _costReportSentMemo = '';
+
+function costReportParse(doc) {
+  const d = { runs: [], games: {} };
+  try {
+    const raw = doc && doc.fields && doc.fields.data;
+    if (raw) {
+      const j = JSON.parse(raw);
+      if (j && Array.isArray(j.runs)) d.runs = j.runs;
+      if (j && j.games && typeof j.games === 'object') d.games = j.games;
+    }
+  } catch (e) { console.error('costReport parse failed', e); }
+  return d;
+}
+async function costReportSave(env, d) {
+  await patchDoc(env, COST_REPORT_PATH, { data: JSON.stringify(d) }, ['data']);
+}
+// o = { kind: 'auto'|'manual'|'slot', start, end, checked, games, packages, unreachable, partial, skipped, held }
+async function costLogRun(env, o) {
+  const d = costReportParse(await getDoc(env, COST_REPORT_PATH));
+  d.runs.push({
+    k: String(o.kind || 'auto'), s: Number(o.start) || 0, e: Number(o.end) || Date.now(),
+    c: Number(o.checked) || 0, g: Number(o.games) || 0, p: Number(o.packages) || 0,
+    u: Number(o.unreachable) || 0, pa: Number(o.partial) || 0, sk: Number(o.skipped) || 0, h: Number(o.held) || 0
+  });
+  if (d.runs.length > COST_REPORT_MAX_RUNS) d.runs = d.runs.slice(-COST_REPORT_MAX_RUNS);
+  await costReportSave(env, d);
+}
+// saved = [{ packageLabel, oldCost, newCost }]  - keeps the FIRST old value of the period, the LATEST new value.
+async function costLogChange(env, gameId, gameName, saved) {
+  const d = costReportParse(await getDoc(env, COST_REPORT_PATH));
+  const prev = d.games[gameId] && Array.isArray(d.games[gameId].rows) ? d.games[gameId].rows : [];
+  const byLabel = new Map(prev.map(r => [r.l, r]));
+  (Array.isArray(saved) ? saved : []).forEach(u => {
+    const l = String(u.packageLabel || ''), ex = byLabel.get(l);
+    byLabel.set(l, { l, o: ex ? ex.o : (Number(u.oldCost) || 0), n: Number(u.newCost) || 0 });
+  });
+  d.games[gameId] = { name: String(gameName || gameId), at: Date.now(), rows: [...byLabel.values()].slice(0, COST_REPORT_MAX_ROWS) };
+  const keep = Object.keys(d.games).sort((a, b) => (d.games[b].at || 0) - (d.games[a].at || 0)).slice(0, COST_REPORT_MAX_GAMES);
+  Object.keys(d.games).forEach(id => { if (!keep.includes(id)) delete d.games[id]; });
+  await costReportSave(env, d);
+}
+function costReportRowLine(r) {
+  const o = Number(r.o) || 0, n = Number(r.n) || 0;
+  if (o > 0) {
+    const pct = (n - o) / o * 100;
+    return `${r.l}: ${o.toLocaleString()} → ${n.toLocaleString()} (${pct > 0 ? '+' : ''}${pct.toFixed(1)}%${Math.abs(pct) >= BIG_CHANGE_PCT ? ' !' : ''})`;
+  }
+  return `${r.l}: new → ${n.toLocaleString()}`;
+}
+async function sendCostDailyReport(env, log, today) {
+  // Failure / held counters that the sweeps keep for the day (not part of the run log).
+  let checkedLine = '', warn = [];
+  try {
+    const sd = await getDoc(env, 'settings/priceUpdateSweep');
+    const st = (sd && sd.fields) || {};
+    const c = (st.cont && typeof st.cont === 'object') ? st.cont : null;
+    if (c && c.dayDate === today && Number(c.dayChecked) > 0) {
+      checkedLine = `Checked ${c.dayChecked} time(s) today (continuous mode)`;
+      if (Number(c.dayUnreachable)) warn.push(`⚠️ ${c.dayUnreachable} check(s) failed (provider not answering)`);
+      if (Number(c.dayPartial)) warn.push(`⚠️ ${c.dayPartial} check(s) only partly done`);
+      if (Number(c.dayHeld)) warn.push(`⏸ ${c.dayHeld} big Cost jump(s) held for confirmation`);
+    } else if (st.slotsDate === today && Number(st.dayRuns) > 0) {
+      checkedLine = `Checked ${st.dayChecked || 0} game(s) in ${st.dayRuns} scheduled run(s) today`;
+      if (Number(st.dayUnreachable)) warn.push(`⚠️ ${st.dayUnreachable} game(s) could not be checked (provider not answering)`);
+      if (Number(st.daySkipped)) warn.push(`⚠️ ${st.daySkipped} game(s) skipped (kept failing)`);
+      if (Number(st.dayPartial)) warn.push(`⚠️ ${st.dayPartial} game(s) only partly checked`);
+    }
+  } catch (e) { console.error('cost report counters failed', e); }
+
+  const runs = log.runs.slice().sort((a, b) => (a.s || a.e || 0) - (b.s || b.e || 0));
+  const ids = Object.keys(log.games).sort((a, b) => (log.games[b].at || 0) - (log.games[a].at || 0));
+  const totPk = ids.reduce((n, id) => n + (log.games[id].rows || []).length, 0);
+  const head = `Cost Update — report ${today}`;
+  const summary = totPk > 0 ? `${totPk} package(s) in ${ids.length} game(s) updated · Cost only, Price unchanged` : 'No Cost changes found';
+  const lines = [summary, ...(checkedLine ? [checkedLine] : []), ...warn];
+  const clock = (ms) => (ms ? costClock(ms) : '-');
+  const runRows = runs.map((r, i) => [String(i + 1), clock(r.s || r.e) + (r.k === 'manual' ? ' (manual)' : ''), clock(r.e), String(r.c || 0), String(r.g || 0), String(r.p || 0)]);
+
+  const mainBlocks = [rbPara(head, true), ...lines.map(l => rbPara(l))];
+  if (runRows.length) mainBlocks.push(rbTable(['#', 'Start', 'End', 'Checked', 'Games', 'Pkgs'], runRows));
+  const pre = runRows.length
+    ? '<pre>' + ['#  Start          End    Chk Gm Pk'].concat(runRows.map(r => `${r[0].padEnd(2)} ${r[1].padEnd(14)} ${r[2].padEnd(6)} ${r[3].padStart(3)} ${r[4].padStart(2)} ${r[5].padStart(2)}`)).map(esc).join('\n') + '</pre>'
+    : '';
+  const mainHtml = `<b>${esc(head)}</b>\n${lines.map(esc).join('\n')}${pre ? '\n\n' + pre : ''}`;
+
+  // Game list: collapsed by default, one tap opens a game. Chunked so no message gets too big.
+  const gameBlocks = (id) => {
+    const it = log.games[id], rows = it.rows || [];
+    return rbDetails(`${it.name || id} · ${rows.length} pkg ${costDigestDir(rows)}`, [rbList(rows.map(costReportRowLine))]);
+  };
+  const gameHtml = (idList) => {
+    let out = '', used = 0;
+    for (const id of idList) {
+      const it = log.games[id], rows = it.rows || [];
+      const part = `<b>${esc(it.name || id)}</b>\n${rows.map(r => esc(costReportRowLine(r))).join('\n')}\n\n`;
+      if (used + part.length > 3000) { out += '… (more games in the Admin panel)'; break; }
+      out += part; used += part.length;
+    }
+    return out.trim();
+  };
+  const first = ids.slice(0, COST_REPORT_GAMES_PER_MSG);
+  const firstBlocks = [...mainBlocks];
+  if (first.length) {
+    firstBlocks.push(rbPara(`Game list (${ids.length}) — tap a game to open it`, true));
+    first.forEach(id => firstBlocks.push(gameBlocks(id)));
+  }
+  const firstHtml = mainHtml + (first.length ? `\n\n<b>Game list (${ids.length})</b>\n<blockquote expandable>${gameHtml(first)}</blockquote>` : '');
+  const r1 = await sendRichOrClassic(env, env.TELEGRAM_CHAT_ID, firstBlocks, [], { text: firstHtml.slice(0, 4000) });
+  if (!(r1 && r1.ok)) return false;
+  for (let i = COST_REPORT_GAMES_PER_MSG; i < ids.length; i += COST_REPORT_GAMES_PER_MSG) {
+    const part = ids.slice(i, i + COST_REPORT_GAMES_PER_MSG);
+    try {
+      await sendRichOrClassic(env, env.TELEGRAM_CHAT_ID,
+        [rbPara(`Cost Update — game list (cont.)`, true), ...part.map(gameBlocks)], [],
+        { text: `<b>Cost Update — game list (cont.)</b>\n<blockquote expandable>${gameHtml(part)}</blockquote>`.slice(0, 4000) });
+    } catch (e) { console.error('cost report continuation failed', e); }
+  }
+  return true;
+}
+// Called every cron tick: sends the report once per Yangon day, at/after COST_REPORT_HOUR. Retries on later ticks if Telegram fails.
+async function costReportTick(env) {
+  const y = yangonNow();
+  if (y.getUTCHours() < COST_REPORT_HOUR) return;
+  const today = yangonDateStr(y);
+  if (_costReportSentMemo === today) return;
+  const doc = await getDoc(env, COST_REPORT_PATH);
+  if (doc && doc.fields && doc.fields.sentDate === today) { _costReportSentMemo = today; return; }
+  const ok = await sendCostDailyReport(env, costReportParse(doc), today);
+  if (!ok) return;
+  _costReportSentMemo = today;
+  // The log restarts empty: the next report covers everything since this one.
+  await patchDoc(env, COST_REPORT_PATH, { sentDate: today, data: JSON.stringify({ runs: [], games: {} }) }, ['sentDate', 'data']);
+}
+
 function costStartText(title, line) {
   return `🔄 <b>${esc(title)} — starting</b>\n${line}\n🕐 ${costClock(Date.now())} (Yangon)`;
 }
@@ -3374,8 +3521,10 @@ async function runContinuousCostTick(env, st, todayStr) {
   };
   const finishRun = async () => {
     if (!run.open) return;
-    const ok = await costNoticeSend(env, costFinishText('Cost Update', { checked: run.checked, games: run.games, packages: run.packages, names: run.names, unreachable: cycUnreachable, held: run.held, started: run.start }));
-    if (ok) run.open = false; // not sent (Telegram hiccup): stays open and is retried on the next tick
+    let ok = false;
+    try { await costLogRun(env, { kind: 'auto', start: run.start, end: Date.now(), checked: run.checked, games: run.games, packages: run.packages, unreachable: cycUnreachable, held: run.held }); ok = true; }
+    catch (e) { console.error('Cost run log failed', e); }
+    if (ok) run.open = false; // not logged (Firestore hiccup): stays open and is retried on the next tick
   };
 
   if (subrequestsLeft(env) < COST_START_MIN_BUDGET) {
@@ -3386,7 +3535,7 @@ async function runContinuousCostTick(env, st, todayStr) {
   if (queue && !queue.length && nowMs - (Number(c.builtAt) || 0) < COST_CONT_IDLE_MS) return;
 
   // A new Yangon day: send yesterday's summary once (only if anything was checked).
-  if (c.dayDate && c.dayDate !== todayStr && Number(c.dayChecked) > 0) {
+  if (COST_LEGACY_MESSAGES && c.dayDate && c.dayDate !== todayStr && Number(c.dayChecked) > 0) {
     const body = Number(c.dayPackages) > 0
       ? `${c.dayPackages} package(s) in ${c.dayGames} game(s) updated · Cost only, Price unchanged`
       : 'No Cost changes found';
@@ -3416,7 +3565,7 @@ async function runContinuousCostTick(env, st, todayStr) {
     if (run.open) { await finishRun(); run.open = false; } // normally already sent at the end of the last tick of the cycle
     if (queue && queue.length) {
       const skippedN = Object.keys(crashes).filter(id => (Number(crashes[id]) || 0) >= 2).length;
-      if ((cycUnreachable || skippedN) && nowMs - lastWarnAt > COST_CONT_WARN_GAP_MS) {
+      if (COST_LEGACY_MESSAGES && (cycUnreachable || skippedN) && nowMs - lastWarnAt > COST_CONT_WARN_GAP_MS) {
         const w = [];
         if (cycUnreachable) w.push(`⚠️ ${cycUnreachable} check(s) failed in the last cycle (provider not answering)`);
         if (skippedN) w.push(`⚠️ ${skippedN} game(s) skipped (kept failing)`);
@@ -3434,7 +3583,7 @@ async function runContinuousCostTick(env, st, todayStr) {
     queue = rows.filter(g => isLinked(g.fields)).map(g => String(g.id)).sort();
     pos = 0; builtAt = nowMs; cycUnreachable = 0;
     Object.assign(run, { checked: 0, games: 0, packages: 0, held: 0, names: [] });
-    if (costNotifyAll(env) && queue.length && await costNoticeSend(env, costStartText('Cost Update', `Checking ${queue.length} linked game(s) against the providers.`))) {
+    if (costNotifyAll(env) && queue.length) { // logged only: no "starting" message any more
       run.open = true; run.start = nowMs;
     }
     const live = new Set(queue);
@@ -3486,8 +3635,7 @@ async function runContinuousCostTick(env, st, todayStr) {
             // Runs right BEFORE the first Cost change of a run is saved: the admin hears "starting" first.
             onApplyStart: async (gameName, n) => {
               if (run.open) return;
-              const ok = await costNoticeSend(env, costStartText('Cost Update', `Provider price change found - applying the new Cost now.\nFirst: <b>${esc(gameName)}</b> (${n} package(s))\nPrice is not touched.`));
-              if (ok) { run.open = true; run.start = Date.now(); }
+              run.open = true; run.start = Date.now(); // logged at the end of the cycle; no "starting" message any more
             }
           });
           if (r.status !== 'none') {
@@ -3597,7 +3745,7 @@ async function runAutoPriceUpdateSweep(env, opts) {
     const base = manual ? { costRun: run } : { slotsDate: todayStr, slotsDone: doneSlots, slotAttempts: { ...attemptsMap, [key]: attemptsNow }, costRun: run };
     await patchDoc(env, 'settings/priceUpdateSweep', base, Object.keys(base));
     // Tell the admin the run is starting (a new message, so it notifies). Non-critical: never blocks the run.
-    await costNoticeSend(env, costStartText(manual ? 'Manual Cost Update' : 'Cost Update', manual ? 'Checking every linked game against the providers now.' : `Scheduled run (${esc(String(key))} slot) - checking every linked game against the providers.`));
+    if (COST_LEGACY_MESSAGES) await costNoticeSend(env, costStartText(manual ? 'Manual Cost Update' : 'Cost Update', manual ? 'Checking every linked game against the providers now.' : `Scheduled run (${esc(String(key))} slot) - checking every linked game against the providers.`));
   }
   run.ticks = (Number(run.ticks) || 0) + 1;
   run.updatedGames = Number(run.updatedGames) || 0;
@@ -3617,7 +3765,8 @@ async function runAutoPriceUpdateSweep(env, opts) {
 
     if (manual) {
       await patchDoc(env, 'settings/priceUpdateSweep', { manualCost: false, costRun: null }, ['manualCost', 'costRun']);
-      await costNoticeSend(env, costFinishText('Manual Cost Update', { checked: result.checked, games: result.updatedGames, packages: result.updatedPackages, unreachable: result.unreachable, partial: result.partial, skipped: result.skipped, started: Number(run.startedAt) || 0 }));
+      try { await costLogRun(env, { kind: 'manual', start: Number(run.startedAt) || 0, end: Date.now(), checked: result.checked, games: result.updatedGames, packages: result.updatedPackages, unreachable: result.unreachable, partial: result.partial, skipped: result.skipped }); }
+      catch (e) { console.error('Manual cost run log failed', e); }
       return;
     }
 
@@ -3637,10 +3786,11 @@ async function runAutoPriceUpdateSweep(env, opts) {
       ['slotsDate', 'slotsDone', 'dayRuns', 'dayGames', 'dayPackages', 'dayChecked', 'dayUnreachable', 'daySkipped', 'dayPartial', 'costRun']);
     covered.forEach(t => _costSlotMemo.done.add(t));
     // This run is finished: tell the admin right away (the day summary below only comes after the LAST slot).
-    await costNoticeSend(env, costFinishText('Cost Update', { checked: result.checked, games: result.updatedGames, packages: result.detected, unreachable: result.unreachable, partial: result.partial, skipped: result.skipped, started: Number(run.startedAt) || 0 }));
+    try { await costLogRun(env, { kind: 'slot', start: Number(run.startedAt) || 0, end: Date.now(), checked: result.checked, games: result.updatedGames, packages: result.detected, unreachable: result.unreachable, partial: result.partial, skipped: result.skipped }); }
+    catch (e) { console.error('Cost run log failed', e); }
 
     // One summary message once every scheduled slot for today has finished (also tells you "nothing changed").
-    if (schedule.length && schedule.every(t => newDone.includes(t)) && st.summarySentDate !== todayStr) {
+    if (COST_LEGACY_MESSAGES && schedule.length && schedule.every(t => newDone.includes(t)) && st.summarySentDate !== todayStr) {
       const body = dayPackages > 0
         ? `${dayPackages} package(s) in ${dayGames} game(s) updated · Cost only, Price unchanged`
         : 'No Cost changes found';
@@ -3694,10 +3844,10 @@ async function startManualCostRun(env) {
   await runAutoPriceUpdateSweep(env);
   const after = await getDoc(env, 'settings/priceUpdateSweep');
   const r = after && after.fields && after.fields.costRun;
-  if (!r || !r.slot) return 'Manual Cost run finished (summary sent to Telegram).';
+  if (!r || !r.slot) return 'Manual Cost run finished (it is listed in the 9 PM Cost report).';
   const total = Array.isArray(r.queue) ? r.queue.length : 0;
   const doneN = Array.isArray(r.queue) ? r.queue.filter(id => r.lastId && id <= r.lastId).length : 0;
-  return `Manual Cost run started - ${doneN}/${total} game(s) checked so far. The rest continues automatically (about every 4 minutes); a summary is sent to Telegram at the end.`;
+  return `Manual Cost run started - ${doneN}/${total} game(s) checked so far. The rest continues automatically (about every 4 minutes); it will be listed in the 9 PM Cost report.`;
 }
 
 // ---------------------------------------------------------------------------
@@ -4285,11 +4435,9 @@ async function costCheckGame(env, g, ctx, slotLabel, opts) {
   // ---- Tell the admin. Saved first, so a crash here can never cause a duplicate later. ----
   if (saved.length) {
     try {
-      await costDigestAdd(env, g.id, gameName, saved);
+      await costLogChange(env, g.id, gameName, saved); // goes into the 21:00 report (no per-game / per-run message)
     } catch (e) {
-      console.error('Cost digest failed, sending the old per-game table instead', g.id, e);
-      try { await sendChangeSummaries(env, 'Cost Update', slotLabel, saved, 'oldCost', 'newCost', 'Cost', 'Cost only, Price unchanged'); }
-      catch (e2) { console.error('Cost update Telegram message failed for game', g.id, e2); }
+      console.error('Cost change log failed', g.id, e);
     }
   }
   // Guard alerts only go out once their state is saved (otherwise the same alert would repeat on every check).
@@ -4352,9 +4500,9 @@ async function handleCostCommand(env, msg) {
   const st = (stateDoc && stateDoc.fields) || {};
   if (arg === 'now') {
     const active = st.costRun && typeof st.costRun === 'object' && st.costRun.slot;
-    if (st.manualCost === true || active) return reply('⏳ A Cost run is already in progress - it finishes on its own and a summary is sent here.');
+    if (st.manualCost === true || active) return reply('⏳ A Cost run is already in progress - it finishes on its own and is listed in the 9 PM Cost report.');
     await patchDoc(env, 'settings/priceUpdateSweep', { manualCost: true, costRun: null }, ['manualCost', 'costRun']);
-    return reply('✅ Full Cost check queued. It starts within about a minute, goes through every game on the next ticks and sends a summary here.');
+    return reply('✅ Full Cost check queued. It starts within about a minute, goes through every game on the next ticks and is listed in the 9 PM Cost report.');
   }
   const now = Date.now();
   const c = (st.cont && typeof st.cont === 'object') ? st.cont : {};
@@ -5517,6 +5665,7 @@ async function runCronSweepBody(env) {
 
 async function runCronSweepSteps(env, minute) {
   const _min = Number.isFinite(minute) ? minute : new Date().getUTCMinutes();
+  try { await costReportTick(env); } catch (e) { console.error('cost report tick failed', e); } // 21:00 Yangon, once a day
   // Kill switch: flips a scheduled close when its time arrives, and while ON
   // stops taking in / fulfilling anything new. Orders already placed with a
   // provider keep being polled so they can still finish. Pending orders wait.
@@ -5566,6 +5715,9 @@ try { await reconcileWalletHolds(env); } catch (e) { console.error('reconcileWal
   // it runs on EVERY even tick, so a top-up whose webhook never arrived is still Completed within ~2 minutes.
   // (slots 1 and 2 already ran it above)
   if (slot !== 1 && slot !== 2) { try { await pollPendingG2BulkGameOrders(env); } catch (e) { console.error('g2bulk fast poll failed', e); } }
+  // Customer broadcasts: one tiny query when nothing is new, so it runs every even tick (slot 3 already ran it above).
+  // Before, a broadcast the admin's "send now" call could not run (cron lock busy) waited up to ~20 minutes.
+  if (slot !== 3) { try { await sweepNotificationBroadcasts(env); } catch (e) { console.error('broadcast fast sweep failed', e); } }
 }
 
 // ---------------------------------------------------------------------------
@@ -6589,7 +6741,8 @@ async function sweepNotificationBroadcasts(env) {
     // Scheduled for later (admin picked a send time): leave it for a future tick.
     if (n.fields.timestamp && Date.parse(n.fields.timestamp) > Date.now()) continue;
     const titleEn = n.fields.title || 'Linn Game Store';
-    const bodyEn = n.fields.intro || n.fields.message || '';
+    const bodyEn = n.fields.intro || n.fields.message
+      || String(n.fields.details || '').replace(/\s+/g, ' ').trim().slice(0, 120) || titleEn;
     // optional Burmese version: admin can add titleMy / introMy on the notification doc
     const titleMy = n.fields.titleMy || '', bodyMy = n.fields.introMy || '';
     let recipients;
